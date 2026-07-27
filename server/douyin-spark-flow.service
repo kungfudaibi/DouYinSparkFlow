@@ -1,0 +1,37 @@
+[Unit]
+Description=DouYin Spark Flow daily message task
+After=network-online.target
+Wants=network-online.target
+Requires=douyin-spark-flow-xvfb.service douyin-spark-flow-browser.service
+After=douyin-spark-flow-xvfb.service
+After=douyin-spark-flow-browser.service
+
+[Service]
+Type=oneshot
+User=douyin-spark
+Group=douyin-spark
+WorkingDirectory=/opt/douyin-spark-flow/app
+EnvironmentFile=/etc/douyin-spark-flow.env
+Environment=HOME=/var/lib/douyin-spark-flow
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/douyin-spark-flow/browsers
+Environment=BROWSER_USER_DATA_DIR=/var/lib/douyin-spark-flow/profile-v2
+Environment=ARTIFACTS_DIR=/var/lib/douyin-spark-flow/artifacts
+Environment=LOG_DIR=/var/log/douyin-spark-flow
+Environment=BROWSER_CDP_URL=http://127.0.0.1:9222
+ExecStart=/usr/bin/flock -n /var/lib/douyin-spark-flow/task.lock /opt/douyin-spark-flow/venv/bin/python main.py
+TimeoutStartSec=20min
+TimeoutStopSec=30s
+KillMode=control-group
+CPUQuota=80%
+MemoryHigh=1100M
+MemoryMax=1400M
+TasksMax=256
+OOMPolicy=stop
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/douyin-spark-flow /var/log/douyin-spark-flow
+
+[Install]
+WantedBy=multi-user.target

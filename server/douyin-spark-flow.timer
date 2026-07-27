@@ -1,0 +1,11 @@
+[Unit]
+Description=Run DouYin Spark Flow every morning
+
+[Timer]
+OnCalendar=*-*-* 09:05:00 Asia/Shanghai
+Persistent=true
+RandomizedDelaySec=5m
+Unit=douyin-spark-flow.service
+
+[Install]
+WantedBy=timers.target

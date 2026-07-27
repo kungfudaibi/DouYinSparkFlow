@@ -1,0 +1,23 @@
+[Unit]
+Description=Persistent Chromium for DouYin Spark Flow
+Requires=douyin-spark-flow-xvfb.service
+After=douyin-spark-flow-xvfb.service network-online.target
+
+[Service]
+User=douyin-spark
+Group=douyin-spark
+Environment=DISPLAY=:99
+Environment=HOME=/var/lib/douyin-spark-flow
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/douyin-spark-flow/browsers
+ExecStart=/opt/douyin-spark-flow/browsers/chromium-1208/chrome-linux64/chrome --no-sandbox --no-first-run --no-default-browser-check --disable-dev-shm-usage --disable-gpu --disable-software-rasterizer --disable-blink-features=AutomationControlled --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-features=Translate,MediaRouter,OptimizationHints --remote-allow-origins=* --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --user-data-dir=/var/lib/douyin-spark-flow/profile-v2 --window-size=1440,1000 --lang=zh-CN https://creator.douyin.com/creator-micro/data/following/chat
+Restart=always
+RestartSec=5
+CPUQuota=70%
+MemoryHigh=1100M
+MemoryMax=1400M
+TasksMax=256
+KillMode=control-group
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

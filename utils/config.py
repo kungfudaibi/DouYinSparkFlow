@@ -1,25 +1,23 @@
-import os, sys
-from enum import Enum
 import json
 import logging
-from utils.logger import setup_logger
+import os
+import sys
+from enum import Enum
+
 from utils import norm
+from utils.logger import setup_logger
 
 logger = setup_logger(level=logging.DEBUG)
 
-"""
-是否启用调试模式
-更详细的日志打印，浏览器操作可视化等
-"""
 DEBUG = True
 config = None
 userData = None
 
 
 class Environment(Enum):
-    GITHUBACTION = "GITHUB_ACTION"  # GitHub Action 运行
-    LOCAL = "LOCAL"  # 本地代码运行
-    PACKED = "PACKED"  # PyInstaller 打包运行
+    GITHUBACTION = "GITHUB_ACTION"
+    LOCAL = "LOCAL"
+    PACKED = "PACKED"
 
     def __str__(self):
         return self.value
@@ -28,19 +26,14 @@ class Environment(Enum):
 def get_environment():
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
         return Environment.PACKED
-    elif os.getenv("GITHUB_ACTIONS") == "true":
+    if os.getenv("GITHUB_ACTIONS") == "true":
         return Environment.GITHUBACTION
-    else:
-        return Environment.LOCAL
+    return Environment.LOCAL
 
 
 def get_config():
-    """
-    获取配置信息
-    :return: 配置字典
-    """
+    """读取服务端运行配置。"""
     global config
-
     if config:
         return config
 
@@ -53,67 +46,53 @@ def get_config():
         "hitokotoTypes": json.loads(
             os.getenv("HITOKOTO_TYPES", '["文学","影视","诗词","哲学"]')
         ),
-        "matchMode": os.getenv("MATCH_MODE", "nickname"),  # 是否使用短 ID 进行好友匹配
-        "browserTimeout": int(
-            os.getenv("BROWSER_TIMEOUT", "120000")
-        ),  # 浏览器操作超时时间，单位毫秒
-        "friendListTimeout": int(
-            os.getenv("FRIEND_LIST_WAIT_TIME", "2000")
-        ),  # 好友列表加载超时时间，单位毫秒
-        "taskRetryTimes": int(os.getenv("TASK_RETRY_TIMES", "3")),  # 任务重试次数
-        "logLevel": os.getenv("LOG_LEVEL", "DEBUG"),  # 日志级别
+        "matchMode": os.getenv("MATCH_MODE", "nickname"),
+        "browserTimeout": int(os.getenv("BROWSER_TIMEOUT", "120000")),
+        "friendListTimeout": int(os.getenv("FRIEND_LIST_WAIT_TIME", "2000")),
+        "taskRetryTimes": int(os.getenv("TASK_RETRY_TIMES", "3")),
+        "sendConfirmTimeout": int(os.getenv("SEND_CONFIRM_TIMEOUT", "15000")),
+        "artifactsDir": os.getenv("ARTIFACTS_DIR", "artifacts"),
+        "logLevel": os.getenv("LOG_LEVEL", "INFO"),
     }
-
     return config
-
-
-def sanitize_cookies(cookies):
-    for cookie in cookies:
-        if "sameSite" in cookie:
-            cookie.pop("sameSite")  # 移除 sameSite 字段，Playwright 可能不支持该字段
-    return cookies
 
 
 def get_userData():
     """
-    获取用户数据目录
-    :return: 用户数据目录路径
+    持久浏览器配置只对应一个抖音账号。登录态由浏览器用户目录保存，
+    不再从环境变量注入 Cookie。
     """
     global userData
-
-    if userData:
+    if userData is not None:
         return userData
 
-    tasks = json.loads(os.getenv("TASKS", "[]"))
+    try:
+        tasks = json.loads(os.getenv("TASKS", "[]"))
+    except json.JSONDecodeError as exc:
+        raise ValueError("TASKS 不是合法 JSON") from exc
 
-    userData = []
+    if not isinstance(tasks, list) or len(tasks) != 1:
+        raise ValueError("服务端持久浏览器模式要求 TASKS 中恰好配置一个账号")
 
-    for task in tasks:
-        username = task.get("username", "未知用户")
-        unique_id = task.get("unique_id")
-        if not unique_id:
-            logger.warning(f"{username} 的任务  缺少 unique_id 字段，已跳过")
-            continue
-        cookies_key = f"cookies_{unique_id}".upper()
-        cookies_str = (
-            os.getenv(cookies_key, "").encode("utf-8").decode("unicode_escape")
-        )
-        if not cookies_str:
-            logger.warning(f"{username} 的任务 缺少 {cookies_key} 环境变量，已跳过")
-            continue
-        try:
-            cookies = json.loads(cookies_str)
-        except json.JSONDecodeError:
-            logger.warning(f"{username} 的任务 {cookies_key} 格式不正确，已跳过")
-            continue
+    task = tasks[0]
+    username = str(task.get("username", "")).strip() or "未知用户"
+    unique_id = str(task.get("unique_id", "")).strip()
+    targets = [
+        norm(str(target))
+        for target in task.get("targets", [])
+        if str(target).strip()
+    ]
 
-        userData.append(
-            {
-                "unique_id": unique_id,
-                "username": username,
-                "cookies": sanitize_cookies(cookies),
-                "targets": [norm(t) for t in task.get("targets", [])], # 标准化目标列表
-            }
-        )
+    if not unique_id:
+        raise ValueError(f"{username} 的任务缺少 unique_id")
+    if not targets:
+        raise ValueError(f"{username} 的任务没有有效 targets")
 
+    userData = [
+        {
+            "unique_id": unique_id,
+            "username": username,
+            "targets": targets,
+        }
+    ]
     return userData

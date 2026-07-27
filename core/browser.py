@@ -1,52 +1,59 @@
-import os, sys
-import subprocess
+import os
 import traceback
+from pathlib import Path
+
 from playwright.sync_api import sync_playwright
-from utils.config import DEBUG, get_environment, Environment
 
-PLAYWRIGHT_BROWSERS_PATH = "../chrome"
 
-def install_browser():
-    """
-    安装 Chromium 浏览器
-    """
-    try:
-        subprocess.run(["playwright", "install", "chromium"], check=True)
-        print("浏览器安装完成，请重新运行程序。")
-    except subprocess.CalledProcessError as e:
-        print(f"发生未知错误：{e}")
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def get_browser():
-    """
-    启动浏览器实例
-    :return: 浏览器实例
-    """
-
-    headless = True
-
-    env = get_environment()
-    if env == Environment.LOCAL:
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), PLAYWRIGHT_BROWSERS_PATH)
-        )
-        if DEBUG:
-            headless = False
-    elif env == Environment.PACKED:
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.abspath(
-            os.path.join(os.path.dirname(sys.executable), PLAYWRIGHT_BROWSERS_PATH)
+    """启动一个使用固定用户目录的 Chromium 持久上下文。"""
+    user_data_dir = os.getenv("BROWSER_USER_DATA_DIR", "").strip()
+    if not user_data_dir:
+        raise RuntimeError(
+            "缺少 BROWSER_USER_DATA_DIR；为避免登录态失效，已禁用临时 Cookie 会话"
         )
 
+    profile_dir = Path(user_data_dir)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+
+    playwright = sync_playwright().start()
     try:
-        # 启动浏览器
-        playwright = sync_playwright().start() 
-        browser = playwright.chromium.launch(headless=headless)
-        return playwright, browser
-    except Exception as e:
-        # 捕获浏览器启动错误
-        if "Executable doesn't exist" in str(e) and env != Environment.GITHUBACTION:
-            print("浏览器可执行文件不存在！")
-            install_browser()
-            sys.exit(1)
-        else:
-            traceback.print_exc()
+        cdp_url = os.getenv("BROWSER_CDP_URL", "").strip()
+        if cdp_url:
+            browser = playwright.chromium.connect_over_cdp(cdp_url, timeout=15000)
+            if not browser.contexts:
+                raise RuntimeError("CDP 浏览器没有可用上下文")
+            return playwright, browser.contexts[0]
+        context = playwright.chromium.launch_persistent_context(
+            user_data_dir=str(profile_dir),
+            headless=_env_bool("BROWSER_HEADLESS", True),
+            locale="zh-CN",
+            timezone_id="Asia/Shanghai",
+            viewport={"width": 1440, "height": 1000},
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-domain-reliability",
+                "--disable-sync",
+                "--disable-features=Translate,MediaRouter,OptimizationHints",
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-debugging-port=9222",
+                "--remote-allow-origins=*",
+            ],
+        )
+        return playwright, context
+    except Exception:
+        traceback.print_exc()
+        playwright.stop()
+        raise

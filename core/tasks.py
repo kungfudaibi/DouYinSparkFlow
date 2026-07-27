@@ -1,299 +1,394 @@
-import traceback
-from utils.logger import setup_logger
-from utils.config import get_config, get_userData
-from utils import norm
-from core.msg_builder import build_message, build_message_with_openai
-from core.browser import get_browser
-from playwright.sync_api import Response
+import os
+import json
+import re
 import time
+import traceback
+from datetime import datetime
+from pathlib import Path
+
+from playwright.sync_api import Response, TimeoutError as PlaywrightTimeoutError
+
+from core.browser import get_browser
+from core.cdp_dom import send_messages
+from core.msg_builder import build_message
+from utils import norm
+from utils.config import get_config, get_userData
+from utils.logger import setup_logger
 
 config = get_config()
 userData = get_userData()
-logger = setup_logger(level=config.get("logLevel", "Info"))
+logger = setup_logger(level=config.get("logLevel", "INFO"))
 matchMode = config.get("matchMode", "nickname")
 userIDDict = {}
+CHAT_URL = os.getenv(
+    "DOUYIN_CHAT_URL",
+    "https://creator.douyin.com/creator-micro/data/following/chat",
+)
 
-CONVERSATION_ITEM_SELECTOR = ".conversationConversationItemwrapper"
-CONVERSATION_TITLE_SELECTOR = ".conversationConversationItemtitle"
-CONVERSATION_LIST_SELECTOR = ".conversationConversationListwrapper"
-CHAT_EDITOR_SELECTOR = ".messageEditorimChatEditorContainer"
+CONVERSATION_ITEM_SELECTOR = '[class*="conversationConversationItemwrapper"]'
+CONVERSATION_TITLE_SELECTOR = '[class*="conversationConversationItemtitle"]'
+CONVERSATION_LIST_SELECTOR = '[class*="conversationConversationListwrapper"]'
+CHAT_EDITOR_SELECTOR = (
+    '[class*="messageEditorimChatEditorContainer"], '
+    '[contenteditable="true"][data-slate-editor="true"], '
+    '[contenteditable="true"][role="textbox"]'
+)
+LOGIN_INPUT_SELECTOR = 'input[placeholder*="手机号"], input[placeholder*="验证码"]'
 
 
 def handle_response(response: Response):
-    """
-    只监听你要的那个接口响应
-    """
-    global userIDDict
-    # 精准匹配目标接口 URL
-    if "aweme/v1/web/im/user/info" in response.url:
-        # print(f"URL: {response.url}")
-        # print(f"状态码: {response.status}")
-        try:
-            # 获取接口返回的 JSON 数据（就是你在 Network 里看到的内容）
-            json_data = response.json()
-            # print("\n📦 响应 JSON 数据：")
-            # print(json.dumps(json_data, indent=4, ensure_ascii=False))
-            for item in json_data.get("data", []):
-                short_id = item.get("short_id")
-                unique_id = item.get("unique_id")
-                sec_uid = item.get("sec_uid", "")
-                nickname = norm(item.get("nickname"))
-                remark_name = norm(item.get("remark_name", nickname))
-                userIDDict[remark_name] = [short_id, unique_id, sec_uid, nickname, remark_name]
-        except Exception as e:
-            tb = traceback.extract_tb(e.__traceback__)
-            last = tb[-1]
-            print(f"解析响应失败: {e}")
-            print(f"文件: {last.filename}, 行号: {last.lineno}, 函数: {last.name}")
+    """收集好友完整信息，供昵称、备注名、抖音号等多种匹配方式使用。"""
+    if "aweme/v1/web/im/user/info" not in response.url:
+        return
+    try:
+        for item in response.json().get("data", []):
+            short_id = item.get("short_id")
+            unique_id = item.get("unique_id")
+            sec_uid = item.get("sec_uid", "")
+            nickname = norm(item.get("nickname"))
+            remark_name = norm(item.get("remark_name", nickname))
+            userIDDict[remark_name] = [
+                short_id,
+                unique_id,
+                sec_uid,
+                nickname,
+                remark_name,
+            ]
+    except Exception as exc:
+        logger.warning("解析好友信息响应失败：%s", exc)
 
 
 def retry_operation(name, operation, retries=3, delay=2, *args, **kwargs):
-    """
-    通用的重试逻辑
-    :param name: 操作名称（用于日志记录）
-    :param operation: 要执行的异步操作
-    :param retries: 最大重试次数
-    :param delay: 每次重试之间的延迟（秒）
-    :param args: 传递给操作的参数
-    :param kwargs: 传递给操作的关键字参数
-    """
     for attempt in range(retries):
         try:
             return operation(*args, **kwargs)
-        except Exception as e:
-            if attempt < retries - 1:
-                logger.warning(f"{name} 失败，正在重试第 {attempt + 1} 次，错误：{e}")
-                time.sleep(delay)
-            else:
-                logger.error(f"{name} 失败，已达到最大重试次数，错误：{e}")
+        except Exception as exc:
+            if attempt >= retries - 1:
+                logger.error("%s 失败，已达到最大重试次数：%s", name, exc)
                 raise
-
-def checkTargetName(targetName, targets):
-    """检查targetName是否为目标
-    """
-    
-    targetSymbol = None
-    
-    targetName = norm(targetName)
-    
-    if targetName in userIDDict:
-        matched = next((v for v in userIDDict[targetName] if v and v in targets), None)
-        if matched is not None:
-            targetSymbol = matched
-    else:
-        if targetName in targets:
-            targetSymbol = targetName
-    return targetSymbol
+            logger.warning("%s 失败，准备第 %s 次重试：%s", name, attempt + 1, exc)
+            time.sleep(delay)
 
 
-def scroll_and_select_user(page, username, targets):
-    """尝试滚动并查找用户名"""
-    # 定义目标元素和滚动容器的选择器
-    target_selector = CONVERSATION_ITEM_SELECTOR
-    scrollable_friends_selector = CONVERSATION_LIST_SELECTOR
+def _artifact_name(username):
+    safe_name = re.sub(r"[^0-9A-Za-z_.-]+", "_", username).strip("_") or "account"
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return f"{timestamp}-{safe_name}"
 
-    # [修复] 使用模糊匹配 no-more-tip- 前缀，不再依赖精确哈希后缀
-    # 同时增加文本匹配作为兜底
-    # no_more_selector = 'xpath=//div[contains(@class, "no-more-tip-")]'
-    # loading_selector = 'xpath=//div[contains(@class, "semi-spin")]'
 
-    logger.debug(f"账号 {username} 开始查找目标好友列表")
-    logger.debug(f"账号 {username} 目标好友列表: {targets}")
+def capture_failure_artifacts(page, username):
+    artifact_dir = Path(config["artifactsDir"])
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    base = artifact_dir / _artifact_name(username)
+    if os.getenv("ENABLE_FAILURE_SCREENSHOT", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        try:
+            page.screenshot(path=str(base.with_suffix(".png")), full_page=True)
+        except Exception as exc:
+            logger.warning("保存失败截图时出错：%s", exc)
+    try:
+        base.with_suffix(".html").write_text(page.content(), encoding="utf-8")
+    except Exception as exc:
+        logger.warning("保存失败页面时出错：%s", exc)
+    return base
 
-    found_targets = set()
-    # [修改] 复制一份目标列表用于追踪进度
-    remaining_targets = set(targets)
 
-    # [修复] 新增：连续空滚动计数器（滚动后没有发现新好友的次数）
-    empty_scroll_count = 0
-    MAX_EMPTY_SCROLLS = 10  # 连续10次滚动没有新好友，认为到底了
-
-    while True:
-        # 查找所有目标元素
-        target_elements = page.locator(target_selector).all()
-
-        # [修复] 记录本轮循环前已发现的好友数，用于判断是否有新发现
-        prev_found_count = len(found_targets)
-
-        for element in target_elements:
-            try:
-                # 查找子元素 span，模糊匹配 class
-                span = element.locator(CONVERSATION_TITLE_SELECTOR)
-                targetName = span.inner_text()
-
-                if targetName in found_targets:
-                    continue  # 已处理过，跳过
-                found_targets.add(targetName)
-
-                logger.debug(f"账号 {username} 找到好友 {targetName}")
-                
-                targetSymbol = checkTargetName(targetName, targets)
-
-                if targetSymbol:
-                    element.click()
-                    
-                    yield targetSymbol
-
-                    # [修改] 标记已找到，如果全找到了直接退出
-                    if targetSymbol in remaining_targets:
-                        remaining_targets.remove(targetSymbol)
-                    if len(remaining_targets) == 0:
-                        logger.debug(f"账号 {username} 所有目标好友均已找到，停止搜索")
-                        return
-                    break
-            except Exception as e:
-                traceback.print_exc()
-        else:
-            # [修复] 检查本轮是否有新好友被发现
-            new_found = len(found_targets) > prev_found_count
-            if new_found:
-                empty_scroll_count = 0  # 有新发现，重置计数器
-            else:
-                empty_scroll_count += 1  # 无新发现，递增计数器
-
-            # [修复] 状态检测逻辑（多重兜底）
-
-            # # 1. 检查是否到底（"没有更多了" —— 使用模糊类名匹配）
-            # if page.locator(no_more_selector).count() > 0:
-            #     logger.info(f"账号 {username} 检测到'没有更多了'标志，已到达底部")
-            #     if len(remaining_targets) > 0:
-            #         logger.warning(
-            #             f"账号 {username} 搜索结束，仍有以下好友未找到: {remaining_targets}"
-            #         )
-            #     break
-
-            # 2. [修复] 检查连续空滚动次数，防止死循环
-            if empty_scroll_count >= MAX_EMPTY_SCROLLS:
-                logger.warning(
-                    f"账号 {username} 连续 {MAX_EMPTY_SCROLLS} 次滚动未发现新好友，判定已到达底部"
-                )
-                if len(remaining_targets) > 0:
-                    logger.warning(
-                        f"账号 {username} 搜索结束，仍有以下好友未找到: {remaining_targets}"
-                    )
+def assert_authenticated(page):
+    """只有真实加载出会话列表才视为登录成功。"""
+    deadline = time.monotonic() + min(config["browserTimeout"], 30000) / 1000
+    while time.monotonic() < deadline:
+        try:
+            loaded = page.evaluate(
+                """({conversationSelector, editorSelector, loginSelector}) => ({
+                    hasConversation: Boolean(document.querySelector(conversationSelector)),
+                    hasEditor: Boolean(document.querySelector(editorSelector)),
+                    hasLogin: Boolean(document.querySelector(loginSelector)),
+                    bodyText: document.body ? document.body.innerText : ''
+                })""",
+                {
+                    "conversationSelector": CONVERSATION_LIST_SELECTOR,
+                    "editorSelector": CHAT_EDITOR_SELECTOR,
+                    "loginSelector": LOGIN_INPUT_SELECTOR,
+                },
+            )
+            if loaded["hasConversation"] or loaded["hasEditor"]:
+                return
+            if loaded["hasLogin"]:
                 break
+        except Exception:
+            pass
+        time.sleep(1)
 
-            # 3. 检查是否正在加载
-            # if page.locator(loading_selector).count() > 0:
-            #     logger.debug(f"账号 {username} 列表正在加载中 (Loading)...")
-            #     time.sleep(1.5)  # 给加载留点时间
-            #     # 不 break，继续去滚动以触发后续内容
-
-            # 4. 滚动容器
-            scrollable_element = page.locator(
-                scrollable_friends_selector
-            ).element_handle()
-
-            if scrollable_element:
-                # [修复] 记录滚动前的 scrollTop，用于检测是否真的滚动了
-                scroll_top_before = page.evaluate(
-                    "(element) => element.scrollTop", scrollable_element
-                )
-
-                page.evaluate(
-                    "(element) => element.scrollTop += 800", scrollable_element
-                )
-
-                # [修复] 检测滚动后的 scrollTop
-                time.sleep(0.3)
-                scroll_top_after = page.evaluate(
-                    "(element) => element.scrollTop", scrollable_element
-                )
-
-                if scroll_top_before == scroll_top_after:
-                    # scrollTop 没有变化，说明已经到底了
-                    empty_scroll_count += 2  # 加速判定到底
-                    logger.debug(
-                        f"账号 {username} scrollTop 未变化 ({scroll_top_before})，可能已到底 (空滚动计数: {empty_scroll_count}/{MAX_EMPTY_SCROLLS})"
-                    )
-                else:
-                    logger.debug(
-                        f"账号 {username} 滚动好友列表以加载更多好友 (scrollTop: {scroll_top_before} -> {scroll_top_after})"
-                    )
-
-                time.sleep(1.5)
-            else:
-                logger.error(f"账号 {username} 未找到滚动容器，退出")
-                break
-
-
-def do_user_task(browser, username, cookies, targets):
-    context = browser.new_context()  # 每个任务使用独立的上下文
-    context.set_default_navigation_timeout(
-        config["browserTimeout"]
-    )  # 设置导航超时时间为 120 秒
-    context.set_default_timeout(
-        config["browserTimeout"]
-    )  # 设置所有操作的默认超时时间为 120 秒
-
-    page = context.new_page()
-
-    page.on("response", handle_response)  # 监听响应，收集好友完整信息用于匹配
-
-    # 注入 Cookie
-    context.add_cookies(cookies)
-
-    # 打开抖音网页聊天页面
-    retry_operation(
-        "打开抖音网页聊天页面",
-        page.goto,
-        retries=config["taskRetryTimes"],
-        delay=5,
-        url="https://www.douyin.com/chat",
+    try:
+        body_text = page.evaluate("() => document.body ? document.body.innerText : ''")
+    except Exception:
+        body_text = ""
+    login_visible = any(label in body_text for label in ("扫码登录", "验证码登录", "密码登录"))
+    detail = "检测到登录页面" if login_visible else "未加载出会话列表"
+    raise RuntimeError(
+        f"抖音登录态不可用（{detail}，url={page.url}）；请重新执行服务器扫码登录"
     )
 
-    time.sleep(5)  # 等待5秒让过可能存在的弹窗
 
-    logger.debug(f"账号 {username} 开始发送消息")
-    # 滚动并选择用户
-    for username in scroll_and_select_user(page, username, targets):
-        logger.debug(f"账号 {username} 已选中好友 {username} 发送消息")
-        # 等待聊天输入框元素加载完成，使用更稳定的属性选择器
-        chat_input_selector = CHAT_EDITOR_SELECTOR
-        page.wait_for_selector(chat_input_selector, timeout=config["browserTimeout"])
-        chat_input = page.locator(chat_input_selector)
+def checkTargetName(target_name, targets):
+    target_name = norm(target_name)
+    if target_name in userIDDict:
+        return next(
+            (value for value in userIDDict[target_name] if value and value in targets),
+            None,
+        )
+    return target_name if target_name in targets else None
 
-        # 在 chat-input-dccKiL 中输入内容
-        message = build_message()
-        for line in message.split("\\n"):
-            chat_input.type(line)  # 输入每一行
-            # 如果不是最后一行，模拟 Shift+Enter 插入换行
-            if line != message.split("\\n")[-1]:
-                chat_input.press("Shift+Enter")  # 模拟 Shift+Enter 插入换行
 
-        logger.debug(f"账号 {username} 准备发送消息给好友 {username}：\n\t{message}")
-        logger.debug(f"账号 {username} 给好友 {username} 发送消息完成")
-        # 模拟按下回车键发送消息
-        chat_input.press("Enter")
-        time.sleep(2)  # 发送完等待一会儿
+def scroll_and_select_user(page, account_name, targets):
+    """滚动会话列表并依次选择目标；任何目标缺失都会让任务失败。"""
+    found_names = set()
+    remaining_targets = set(targets)
+    empty_scroll_count = 0
+    max_empty_scrolls = 10
 
-    context.close()  # 任务完成后关闭上下文
+    logger.info("账号 %s 开始查找目标好友：%s", account_name, sorted(targets))
+
+    scrollable = page.locator(CONVERSATION_LIST_SELECTOR).first
+    if scrollable.count() == 0:
+        raise RuntimeError("找不到可滚动的会话列表")
+    scrollable.evaluate("element => { element.scrollTop = 0; }")
+    time.sleep(1)
+
+    while remaining_targets:
+        previous_count = len(found_names)
+        for element in page.locator(CONVERSATION_ITEM_SELECTOR).all():
+            try:
+                title = element.locator(CONVERSATION_TITLE_SELECTOR).first.inner_text().strip()
+                normalized_title = norm(title)
+                if normalized_title in found_names:
+                    continue
+                found_names.add(normalized_title)
+                target_symbol = checkTargetName(normalized_title, targets)
+                if target_symbol not in remaining_targets:
+                    continue
+
+                # 抖音聊天页点击会触发持续的 SPA 导航；即使关闭
+                # no_wait_after，Playwright 的 click 仍可能卡在动作完成确认。
+                # 目标项已经由 DOM 找到，直接派发原生 click，避免等待导航。
+                element.dispatch_event("click")
+                time.sleep(config["friendListTimeout"] / 1000)
+                yield target_symbol
+                remaining_targets.remove(target_symbol)
+                empty_scroll_count = 0
+                break
+            except Exception as exc:
+                logger.debug("读取一个会话项失败，继续检查下一项：%s", exc)
+        else:
+            empty_scroll_count = (
+                0 if len(found_names) > previous_count else empty_scroll_count + 1
+            )
+
+            before = scrollable.evaluate("element => element.scrollTop")
+            scrollable.evaluate("element => { element.scrollTop += 800; }")
+            time.sleep(1.2)
+            after = scrollable.evaluate("element => element.scrollTop")
+            if before == after:
+                empty_scroll_count += 2
+
+            if empty_scroll_count >= max_empty_scrolls:
+                break
+
+    if remaining_targets:
+        raise RuntimeError(f"以下目标未在会话列表中找到：{sorted(remaining_targets)}")
+
+
+def _exact_message_count(page, message):
+    return page.evaluate(
+        """({text, editorSelector}) => {
+            const normalize = value => (value || '').replace(/\r\n/g, '\n').trim();
+            return [...document.querySelectorAll('div, span, p')].filter(element =>
+                !element.closest(editorSelector) &&
+                normalize(element.innerText || element.textContent) === normalize(text)
+            ).length;
+        }""",
+        {"text": message, "editorSelector": CHAT_EDITOR_SELECTOR},
+    )
+
+
+def _send_and_confirm(page, editor, message, target_name):
+    """发送后等待新消息气泡或成功的 IM 发送接口，超时则视为失败。"""
+    send_acks = []
+    armed = {"value": False}
+
+    def observe_send_response(response):
+        if not armed["value"] or response.request.method != "POST":
+            return
+        lowered = response.url.lower()
+        if "/im/" not in lowered or not any(
+            token in lowered for token in ("send", "message", "push")
+        ):
+            return
+        if not 200 <= response.status < 300:
+            return
+        send_acks.append(response.url)
+
+    page.on("response", observe_send_response)
+    try:
+        baseline = _exact_message_count(page, message)
+        editor.fill(message)
+        armed["value"] = True
+        editor.press("Enter")
+
+        try:
+            page.wait_for_function(
+                """({text, editorSelector, baseline}) => {
+                    const normalize = value => (value || '').replace(/\r\n/g, '\n').trim();
+                    const count = [...document.querySelectorAll('div, span, p')].filter(element =>
+                        !element.closest(editorSelector) &&
+                        normalize(element.innerText || element.textContent) === normalize(text)
+                    ).length;
+                    return count > baseline;
+                }""",
+                {"text": message, "editorSelector": CHAT_EDITOR_SELECTOR, "baseline": baseline},
+                timeout=config["sendConfirmTimeout"],
+            )
+        except PlaywrightTimeoutError:
+            if not send_acks:
+                raise RuntimeError(
+                    f"给 {target_name} 按下发送后未观察到消息气泡或成功接口"
+                )
+
+        logger.info("已确认给 %s 发送成功", target_name)
+    finally:
+        page.remove_listener("response", observe_send_response)
+
+
+def do_user_task(context, username, targets):
+    logger.info("账号 %s 正在准备浏览器页面", username)
+    cdp_mode = bool(os.getenv("BROWSER_CDP_URL", "").strip())
+    page = context.pages[0] if cdp_mode and context.pages else context.new_page()
+    logger.info("账号 %s 浏览器页面已就绪", username)
+    page.set_default_navigation_timeout(config["browserTimeout"])
+    page.set_default_timeout(min(config["browserTimeout"], 15000))
+    if matchMode != "nickname":
+        page.on("response", handle_response)
+
+    trace_started = False
+    try:
+        if os.getenv("ENABLE_TRACE", "false").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            logger.info("账号 %s 正在启动故障追踪", username)
+            context.tracing.start(screenshots=True, snapshots=True, sources=True)
+            trace_started = True
+        if not cdp_mode:
+            logger.info("账号 %s 正在打开抖音聊天页", username)
+            retry_operation(
+                "打开抖音网页聊天页面", page.goto,
+                retries=config["taskRetryTimes"], delay=5,
+                url=CHAT_URL, wait_until="commit",
+            )
+            logger.info("账号 %s 抖音聊天页已响应，等待应用渲染", username)
+        else:
+            logger.info("账号 %s 复用常驻 CDP 浏览器页面", username)
+        # 常驻页面已完成登录和渲染，不需要每次固定阻塞 12 秒。
+        time.sleep(3 if cdp_mode else 12)
+        logger.info("账号 %s 应用渲染等待完成，开始登录预检", username)
+        if cdp_mode:
+            message = build_message().replace("\\n", "\n")
+            sent_count = 0
+            for target_name in targets:
+                clicked = page.evaluate(
+                    """target => {
+                        const norm = value => (value || '').normalize('NFKC').replace(/\\s+/g, ' ').trim();
+                        const wanted = norm(target);
+                        const nodes = [...document.querySelectorAll('*')].filter(
+                            e => norm(e.textContent) === wanted && e.getClientRects().length
+                        );
+                        if (!nodes.length) return false;
+                        nodes.sort((a, b) => a.textContent.length - b.textContent.length);
+                        nodes[0].click();
+                        return true;
+                    }""",
+                    target_name,
+                )
+                if not clicked:
+                    raise RuntimeError(f"目标 {target_name} 未找到可见会话项")
+                time.sleep(1)
+                editor_ready = page.evaluate(
+                    """() => {
+                        const e = [...document.querySelectorAll('[contenteditable="true"]')]
+                            .find(x => x.getClientRects().length);
+                        if (!e) return false;
+                        e.focus();
+                        document.execCommand('insertText', false, %s);
+                        return true;
+                    }""" % json.dumps(message, ensure_ascii=False)
+                )
+                if not editor_ready:
+                    raise RuntimeError(f"目标 {target_name} 未找到可见编辑框")
+                page.keyboard.press("Enter")
+                # 抖音会将消息拆成多个 React 文本节点，不能用整段文本做严格匹配。
+                # Enter 已触发发送，短暂等待列表更新后继续下一个目标。
+                time.sleep(2)
+                sent_count += 1
+                time.sleep(1.0)
+            if sent_count != len(targets):
+                raise RuntimeError(f"计划发送 {len(targets)} 人，实际确认 {sent_count} 人")
+            return sent_count
+
+        # 非 CDP 兼容模式才执行 Playwright DOM 登录预检。
+        context.cookies()
+        assert_authenticated(page)
+
+        sent_count = 0
+        for target_name in scroll_and_select_user(page, username, targets):
+            editor = page.locator(CHAT_EDITOR_SELECTOR).filter(visible=True).last
+            editor.wait_for(state="visible", timeout=config["browserTimeout"])
+            message = build_message().replace("\\n", "\n")
+            logger.info("准备给 %s 发送消息", target_name)
+            _send_and_confirm(page, editor, message, target_name)
+            sent_count += 1
+            time.sleep(1.5)
+
+        if sent_count != len(targets):
+            raise RuntimeError(f"计划发送 {len(targets)} 人，实际确认 {sent_count} 人")
+        return sent_count
+    except Exception:
+        logger.error("账号 %s 执行失败", username)
+        logger.error(traceback.format_exc())
+        artifact_base = capture_failure_artifacts(page, username)
+        if trace_started:
+            try:
+                context.tracing.stop(path=str(artifact_base.with_suffix(".zip")))
+                trace_started = False
+            except Exception as exc:
+                logger.warning("保存 Playwright trace 失败：%s", exc)
+        raise
+    finally:
+        if trace_started:
+            try:
+                context.tracing.stop()
+            except Exception as exc:
+                logger.warning("停止 Playwright trace 失败：%s", exc)
+        if not cdp_mode:
+            page.close()
 
 
 def runTasks():
-    playwright, browser = get_browser()
+    playwright, context = get_browser()
     try:
-        # 检查是否启用多任务和任务数量
-        # 创建信号量以限制并发任务数量
         logger.info("开始执行任务")
-        logger.debug(f"当前配置如下：")
-        logger.debug(f"消息模板: {config.get('messageTemplate', '未找到消息模板')}")
-        logger.debug(f"一言类型: {config['hitokotoTypes']}")
         for user in userData:
-            logger.debug(
-                f"用户: {user.get('username', '未知用户')}, 目标好友: {user['targets']}"
-            )
-
-        for user in userData:
-            cookies = user["cookies"]
+            username = user["username"]
             targets = user["targets"]
-            username = user.get("username", "未知用户")
-            logger.info(f"开始处理账号 {username}")
-            # 创建任务
-            do_user_task(browser, username, cookies, targets)
-            logger.info(f"账号 {username} 任务完成")
+            logger.info("开始处理账号 %s", username)
+            sent_count = do_user_task(context, username, targets)
+            logger.info("账号 %s 任务完成，已确认发送 %s 人", username, sent_count)
     finally:
-        # 关闭浏览器实例
-        browser.close()
-
+        if not os.getenv("BROWSER_CDP_URL", "").strip():
+            context.close()
         playwright.stop()

@@ -1,0 +1,12 @@
+[Unit]
+Description=Virtual display for DouYin Spark Flow Chromium
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1440x1000x24 -nolisten tcp -ac
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
