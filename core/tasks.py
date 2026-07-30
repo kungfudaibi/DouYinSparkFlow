@@ -294,6 +294,21 @@ def do_user_task(context, username, targets):
             logger.info("账号 %s 抖音聊天页已响应，等待应用渲染", username)
         else:
             logger.info("账号 %s 复用常驻 CDP 浏览器页面", username)
+            # 常驻 Chromium 可能在夜间停留在 DNS 错误页，先做页面健康检查并恢复。
+            if not page.url.startswith(CHAT_URL):
+                logger.warning("常驻页面异常（url=%s），重新打开抖音聊天页", page.url)
+                last_error = None
+                for attempt in range(3):
+                    try:
+                        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
+                        last_error = None
+                        break
+                    except Exception as exc:
+                        last_error = exc
+                        logger.warning("恢复抖音聊天页失败（第 %s 次）：%s", attempt + 1, exc)
+                        time.sleep(5)
+                if last_error is not None or not page.url.startswith(CHAT_URL):
+                    raise RuntimeError(f"常驻浏览器页面无法恢复（url={page.url}）") from last_error
         # 常驻页面已完成登录和渲染，不需要每次固定阻塞 12 秒。
         time.sleep(3 if cdp_mode else 12)
         logger.info("账号 %s 应用渲染等待完成，开始登录预检", username)
@@ -301,7 +316,10 @@ def do_user_task(context, username, targets):
             message = build_message().replace("\\n", "\n")
             sent_count = 0
             for target_name in targets:
-                clicked = page.evaluate(
+                clicked = False
+                for _ in range(30):
+                    try:
+                        clicked = page.evaluate(
                     """target => {
                         const norm = value => (value || '').normalize('NFKC').replace(/\\s+/g, ' ').trim();
                         const wanted = norm(target);
@@ -313,8 +331,13 @@ def do_user_task(context, username, targets):
                         nodes[0].click();
                         return true;
                     }""",
-                    target_name,
-                )
+                            target_name,
+                        )
+                    except PlaywrightTimeoutError:
+                        clicked = False
+                    if clicked:
+                        break
+                    time.sleep(1)
                 if not clicked:
                     raise RuntimeError(f"目标 {target_name} 未找到可见会话项")
                 time.sleep(1)
